@@ -336,6 +336,20 @@
   .db-bar input:focus{border-color:var(--line-2)}
   .db-bar input::placeholder{color:var(--dim)}
   .db-bar .btn{padding:10px 16px;font-size:11.5px;letter-spacing:.1em}
+  .db-strats{display:flex;gap:8px;flex-wrap:wrap;margin:-2px 0 12px}
+  .db-strats button{
+    background:none;border:1px solid var(--line);color:var(--dim);cursor:pointer;
+    font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;padding:5px 10px;
+    transition:color .15s,border-color .15s,background .15s;
+  }
+  .db-strats button:hover{color:var(--paper);border-color:var(--line-2)}
+  .db-strats button.on{color:var(--gold);border-color:var(--gold);background:rgba(214,178,94,.08)}
+  .db-strats .ct{color:var(--dim);margin-left:6px}
+  .db-strats button.on .ct{color:var(--gold)}
+  .db-strats .sep{width:1px;align-self:stretch;background:var(--line);margin:0 4px}
+  .db-strats button.win.on{color:#E9A19C;border-color:#E9A19C;background:rgba(233,161,156,.08)}
+  .db-strats button.win.on .ct{color:#E9A19C}
+  .saved-meta .prize{color:var(--gold);border:1px solid rgba(214,178,94,.45);padding:1px 6px;font-size:9.5px;letter-spacing:.1em}
   .db-status{font-family:var(--mono);font-size:10px;letter-spacing:.05em;color:var(--dim);margin-bottom:12px;line-height:1.6}
   .db-status.ok{color:#7FB08A}
   .db-status.err{color:#E9A19C}
@@ -1087,6 +1101,7 @@
             <button class="btn ghost" id="btnQuery" type="button">查询</button>
             <button class="btn ghost" id="btnQueryClear" type="button">看最近</button>
           </div>
+          <div class="db-strats" id="stratFilter"></div>
           <div class="db-status" id="dbStatus">正在连接本地数据库…</div>
           <div class="query-result" id="queryResult" hidden></div>
           <div class="saved-list" id="savedList"></div>
@@ -1401,6 +1416,10 @@
   };
 
   let curStrat = "hot";
+  let savedStrategy = "";
+  let savedWinOnly = false;
+  let lastStrategies = [];
+  const PRIZE_NAMES = ["", "一等奖", "二等奖", "三等奖", "四等奖", "五等奖", "六等奖"];
 
   /* 观感过滤（结构约束）：默认关闭。
    * 一、二等奖为均分奖：中奖注数越多，单注奖金越低。
@@ -1745,6 +1764,7 @@
         code: issue, strat: curStrat, stratLabel: label,
         locks: locks, picks: picks, ts: Date.now()
       });
+      savedStrategy = curStrat;
       await renderSaved();
       await refreshApiStatus();
       flashNote(res.duplicate
@@ -1764,17 +1784,74 @@
     if (!wrap) return;
     if (!apiReady) return;
     try {
-      const data = await apiGet("api/predictions?limit=20");
-      $("#savedCount").textContent = data.total ? `${data.total} 条` : "";
+      const data = await apiGet(
+        "api/predictions?limit=20" +
+        (savedStrategy ? "&strategy=" + encodeURIComponent(savedStrategy) : "") +
+        (savedWinOnly ? "&win=1" : "")
+      );
+      renderStratFilter(data);
+      const all = Number.isFinite(data.allTotal) ? data.allTotal : data.total;
+      const winTotal = Number.isFinite(data.winTotal) ? data.winTotal : 0;
+      $("#savedCount").textContent = savedWinOnly
+        ? `${data.total} / ${winTotal} 条中奖`
+        : (!all ? "" : (data.total !== all ? `${data.total} / ${all} 条` : `${all} 条`));
       wrap.innerHTML = "";
       if (!data.items.length){
-        wrap.innerHTML = `<div class="saved-empty">还没有推演记录。推演后点「保存推演」，会写进 data/ssq.db。</div>`;
+        wrap.innerHTML = `<div class="saved-empty">${savedWinOnly
+          ? "当前筛选下还没有中奖记录，点「仅中奖」取消过滤。"
+          : (savedStrategy
+            ? `「${stratLabelOf(savedStrategy)}」下还没有推演记录，点上方「全部」可看所有记录。`
+            : "还没有推演记录。推演后点「保存推演」，会写进 data/ssq.db。")}</div>`;
         return;
       }
       data.items.forEach(rec => wrap.appendChild(predCard(rec, true)));
     } catch (e){
       wrap.innerHTML = `<div class="saved-empty">读取记录失败：${e.message}</div>`;
     }
+  }
+
+  function stratLabelOf(key){
+    if (!key) return "";
+    if (STRATS[key]) return STRATS[key].label;
+    const hit = lastStrategies.find(s => s.strategy === key);
+    return hit ? hit.label : key;
+  }
+
+  function renderStratFilter(data){
+    const box = $("#stratFilter");
+    if (!box) return;
+    lastStrategies = data.strategies || [];
+    const all = Number.isFinite(data.allTotal) ? data.allTotal : data.total;
+    const winTotal = Number.isFinite(data.winTotal) ? data.winTotal : 0;
+    const list = [{ strategy: "", label: "全部", count: all }].concat(lastStrategies);
+    box.innerHTML = "";
+    list.forEach(s => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.s = s.strategy || "";
+      if ((s.strategy || "") === savedStrategy) btn.classList.add("on");
+      btn.innerHTML = `${s.label}<span class="ct">${s.count}</span>`;
+      btn.addEventListener("click", async () => {
+        savedStrategy = s.strategy || "";
+        await renderSaved();
+        if (!$("#queryResult").hidden) runQuery();
+      });
+      box.appendChild(btn);
+    });
+    const sep = document.createElement("span");
+    sep.className = "sep";
+    box.appendChild(sep);
+    const winBtn = document.createElement("button");
+    winBtn.type = "button";
+    winBtn.className = "win" + (savedWinOnly ? " on" : "");
+    winBtn.dataset.win = "1";
+    winBtn.innerHTML = `仅中奖<span class="ct">${winTotal}</span>`;
+    winBtn.addEventListener("click", async () => {
+      savedWinOnly = !savedWinOnly;
+      await renderSaved();
+      if (!$("#queryResult").hidden) runQuery();
+    });
+    box.appendChild(winBtn);
   }
 
   function predCard(rec, withTools){
@@ -1799,6 +1876,7 @@
     meta.appendChild(span("code", String(rec.issue ?? "") + " 期"));
     if (rec.day) meta.appendChild(span("", rec.day));
     meta.appendChild(span("mode", rec.strategyLabel || rec.strategy || ""));
+    if (rec.prize) meta.appendChild(span("prize", PRIZE_NAMES[rec.prize] || "中奖"));
     meta.appendChild(span("", picks.length + " 注"));
     if (lockNote) meta.appendChild(span("", lockNote));
     meta.appendChild(span("time", rec.createdAt || savedTime(rec.ts)));
@@ -1883,7 +1961,11 @@
       return;
     }
     try {
-      const data = await apiGet("api/query?q=" + encodeURIComponent(q));
+      const data = await apiGet(
+        "api/query?q=" + encodeURIComponent(q) +
+        (savedStrategy ? "&strategy=" + encodeURIComponent(savedStrategy) : "") +
+        (savedWinOnly ? "&win=1" : "")
+      );
       renderQuery(data);
     } catch (e){
       const box = $("#queryResult");
@@ -1901,7 +1983,10 @@
     head.className = "q-head";
     const checkN = (data.checks || []).length;
     head.innerHTML =
-      `<span>查询 <b>${data.query.value}</b> · 推演 ${data.items.length} 条 · 验票 ${checkN} 条</span>` +
+      `<span>查询 <b>${data.query.value}</b>` +
+      (data.strategy ? ` · 策略 <b>${stratLabelOf(data.strategy)}</b>` : "") +
+      (data.winOnly ? " · <b>仅中奖</b>" : "") +
+      ` · 推演 ${data.items.length} 条 · 验票 ${checkN} 条</span>` +
       `<span>${data.draw ? data.draw.issue + " 期" : "无开奖"}</span>`;
     box.appendChild(head);
 
@@ -1922,7 +2007,10 @@
     } else {
       const none = document.createElement("div");
       none.className = "q-note";
-      none.textContent = "这个期号/日期下没有保存过推演。";
+      none.textContent = data.strategy
+        ? `这个期号/日期下没有「${stratLabelOf(data.strategy)}」的推演记录。`
+        : "这个期号/日期下没有保存过推演。";
+      if (data.winOnly) none.textContent = "这个期号/日期下没有中奖的推演记录。";
       box.appendChild(none);
     }
 
@@ -3040,6 +3128,7 @@
         picks: [{ red: evoResult.pred.red.slice(), blue: evoResult.pred.blue }],
         locks: { red: [], blue: null }
       });
+      savedStrategy = "evolve";
       await renderSaved();
       await refreshApiStatus();
       evoFlash(res.duplicate

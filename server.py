@@ -164,6 +164,32 @@ def hits_of(picks, draw):
     return out
 
 
+def prize_of(hit):
+    """双色球奖级：1 一等 … 6 六等，0 表示未中奖。"""
+    r, b = int(hit["red"]), int(hit["blue"])
+    if r == 6:
+        return 1 if b else 2
+    if r == 5:
+        return 3 if b else 4
+    if r == 4:
+        return 4 if b else 5
+    if r == 3 and b:
+        return 5
+    if b:  # 2+1 / 1+1 / 0+1
+        return 6
+    return 0
+
+
+def best_prize(picks, draw):
+    """一注或多注里最高的奖级（数字最小），未中奖返回 0。"""
+    hits = hits_of(picks, draw)
+    if not hits:
+        return 0
+    tiers = [prize_of(h) for h in hits]
+    tiers = [t for t in tiers if t]
+    return min(tiers) if tiers else 0
+
+
 def next_draw_day(d):
     """双色球每周二、四、日开奖，返回 d 之后的下一个开奖日。"""
     for _ in range(10):
@@ -203,6 +229,7 @@ def row_to_prediction(row, draws_by_issue):
         "createdAt": row["created_at"],
         "ts": row["ts"],
         "hits": hits_of(picks, draw),
+        "prize": best_prize(picks, draw),
     }
 
 
@@ -326,22 +353,56 @@ class Handler(SimpleHTTPRequestHandler):
 
             if path == "/api/predictions":
                 limit = max(1, min(200, int((query.get("limit") or ["20"])[0])))
-                args, params = "", []
+                base_where, base_params = [], []
                 if query.get("issue"):
-                    args, params = "WHERE issue = ?", [query["issue"][0]]
+                    base_where.append("issue = ?")
+                    base_params.append(query["issue"][0])
                 elif query.get("day"):
-                    args, params = "WHERE day = ?", [query["day"][0]]
+                    base_where.append("day = ?")
+                    base_params.append(query["day"][0])
+                strat = (query.get("strategy") or [""])[0].strip()
+                win_only = (query.get("win") or [""])[0].strip().lower() in ("1", "true", "win", "yes")
+                where, params = list(base_where), list(base_params)
+                if strat:
+                    where.append("strategy = ?")
+                    params.append(strat)
+                cond = ("WHERE " + " AND ".join(where)) if where else ""
+                base_cond = ("WHERE " + " AND ".join(base_where)) if base_where else ""
                 with closing(connect()) as conn:
-                    total = conn.execute(f"SELECT COUNT(*) c FROM predictions {args}", params).fetchone()["c"]
+                    all_total = conn.execute(
+                        f"SELECT COUNT(*) c FROM predictions {base_cond}", base_params
+                    ).fetchone()["c"]
                     rows = conn.execute(
-                        f"SELECT * FROM predictions {args} ORDER BY ts DESC, id DESC LIMIT ?",
-                        params + [limit],
+                        f"SELECT * FROM predictions {cond} ORDER BY ts DESC, id DESC",
+                        params,
+                    ).fetchall()
+                    strat_rows = conn.execute(
+                        f"SELECT strategy, strategy_label, COUNT(*) c FROM predictions {base_cond} "
+                        f"GROUP BY strategy ORDER BY c DESC, strategy ASC",
+                        base_params,
                     ).fetchall()
                     draws = {r["issue"]: r for r in conn.execute("SELECT * FROM draws").fetchall()}
+                win_rows = [
+                    r for r in rows
+                    if best_prize(json.loads(r["picks"]), draws.get(r["issue"]))
+                ]
+                shown = win_rows if win_only else rows
                 return self.send_json({
                     "ok": True,
-                    "total": total,
-                    "items": [row_to_prediction(r, draws) for r in rows],
+                    "total": len(shown),
+                    "allTotal": all_total,
+                    "winTotal": len(win_rows),
+                    "winOnly": win_only,
+                    "strategy": strat or None,
+                    "strategies": [
+                        {
+                            "strategy": r["strategy"],
+                            "label": r["strategy_label"] or r["strategy"],
+                            "count": r["c"],
+                        }
+                        for r in strat_rows
+                    ],
+                    "items": [row_to_prediction(r, draws) for r in shown[:limit]],
                 })
 
             if path == "/api/query":
@@ -351,23 +412,49 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json(
                         {"ok": False, "error": "请输入 7 位期号或日期，如 2026133 / 2026-11-17"}, 400
                     )
+                strat = (query.get("strategy") or [""])[0].strip()
+                win_only = (query.get("win") or [""])[0].strip().lower() in ("1", "true", "win", "yes")
+                pred_where = where + (" AND strategy = ?" if strat else "")
+                pred_params = list(params) + ([strat] if strat else [])
                 with closing(connect()) as conn:
                     draw = conn.execute(f"SELECT * FROM draws WHERE {where} ORDER BY issue DESC LIMIT 1", params).fetchone()
                     rows = conn.execute(
-                        f"SELECT * FROM predictions WHERE {where} ORDER BY ts DESC, id DESC LIMIT 100", params
+                        f"SELECT * FROM predictions WHERE {pred_where} ORDER BY ts DESC, id DESC",
+                        pred_params,
                     ).fetchall()
                     checks = conn.execute(
                         f"SELECT * FROM checks WHERE {where} ORDER BY ts DESC, id DESC LIMIT 100", params
                     ).fetchall()
+                    strat_rows = conn.execute(
+                        f"SELECT strategy, strategy_label, COUNT(*) c FROM predictions WHERE {where} "
+                        f"GROUP BY strategy ORDER BY c DESC, strategy ASC",
+                        params,
+                    ).fetchall()
                     draws = {r["issue"]: r for r in conn.execute("SELECT * FROM draws").fetchall()}
+                win_rows = [
+                    r for r in rows
+                    if best_prize(json.loads(r["picks"]), draws.get(r["issue"]))
+                ]
+                shown = win_rows if win_only else rows
                 return self.send_json({
                     "ok": True,
                     "query": {"type": kind, "value": q.strip()},
+                    "strategy": strat or None,
+                    "winOnly": win_only,
+                    "winTotal": len(win_rows),
+                    "strategies": [
+                        {
+                            "strategy": r["strategy"],
+                            "label": r["strategy_label"] or r["strategy"],
+                            "count": r["c"],
+                        }
+                        for r in strat_rows
+                    ],
                     "draw": (
                         {"issue": draw["issue"], "day": draw["day"], "reds": draw["reds"], "blue": draw["blue"]}
                         if draw else None
                     ),
-                    "items": [row_to_prediction(r, draws) for r in rows],
+                    "items": [row_to_prediction(r, draws) for r in shown[:100]],
                     "checks": [row_to_check(r) for r in checks],
                 })
 
